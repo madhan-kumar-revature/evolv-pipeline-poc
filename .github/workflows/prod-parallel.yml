@@ -274,11 +274,20 @@ jobs:
   # Every deploy waits for Release and takes its image from the manifest. An
   # app that isn't in the manifest (not selected) is skipped, and when Release
   # doesn't run, nothing deploys.
+  #
+  # Each deploy also lists its own build in needs. That changes nothing about
+  # when it runs, since Release already waits for every build, but it gives
+  # each app its own row in the run graph: GitHub draws jobs that have exactly
+  # the same jobs before and after them in one box. A build is skipped when an
+  # existing version is deployed, so each deploy checks !cancelled() and
+  # Release's result itself rather than needing every listed job to succeed.
 
   deploy-api:
     name: Deploy API
-    needs: [preflight, release]
-    if: needs.release.outputs.api != ''
+    needs: [preflight, build-api, release]
+    if: >-
+      !cancelled() && needs.release.result == 'success' &&
+      needs.release.outputs.api != ''
     runs-on: ubuntu-latest
     env:
       IMAGE: ${{ needs.release.outputs.api }}
@@ -302,7 +311,7 @@ jobs:
     # Also after the API, so the UI never goes live ahead of the API it calls.
     # A skipped API deploy (API not in this release) still lets it go; a failed
     # one doesn't.
-    needs: [release, deploy-api]
+    needs: [build-ui, release, deploy-api]
     if: >-
       !cancelled() && needs.release.result == 'success' &&
       needs.release.outputs.ui != '' && needs.deploy-api.result != 'failure'
@@ -317,8 +326,10 @@ jobs:
 
   deploy-interviewer:
     name: Deploy interviewer
-    needs: release
-    if: needs.release.outputs.interviewer != ''
+    needs: [build-interviewer, release]
+    if: >-
+      !cancelled() && needs.release.result == 'success' &&
+      needs.release.outputs.interviewer != ''
     runs-on: ubuntu-latest
     env:
       IMAGE: ${{ needs.release.outputs.interviewer }}
@@ -328,8 +339,10 @@ jobs:
 
   deploy-gen-lambda:
     name: Deploy gen Lambda
-    needs: release
-    if: needs.release.outputs.gen_lambda != ''
+    needs: [build-gen-lambda, release]
+    if: >-
+      !cancelled() && needs.release.result == 'success' &&
+      needs.release.outputs.gen_lambda != ''
     runs-on: ubuntu-latest
     env:
       IMAGE: ${{ needs.release.outputs.gen_lambda }}
@@ -342,8 +355,10 @@ jobs:
 
   deploy-grading-lambda:
     name: Deploy grading Lambda
-    needs: release
-    if: needs.release.outputs.grading_lambda != ''
+    needs: [build-grading-lambda, release]
+    if: >-
+      !cancelled() && needs.release.result == 'success' &&
+      needs.release.outputs.grading_lambda != ''
     runs-on: ubuntu-latest
     env:
       IMAGE: ${{ needs.release.outputs.grading_lambda }}
@@ -356,8 +371,10 @@ jobs:
 
   deploy-embedding-lambda:
     name: Deploy embedding Lambda
-    needs: release
-    if: needs.release.outputs.embedding_lambda != ''
+    needs: [build-embedding-lambda, release]
+    if: >-
+      !cancelled() && needs.release.result == 'success' &&
+      needs.release.outputs.embedding_lambda != ''
     runs-on: ubuntu-latest
     env:
       IMAGE: ${{ needs.release.outputs.embedding_lambda }}
@@ -370,8 +387,10 @@ jobs:
 
   deploy-media-lambda:
     name: Deploy media Lambda
-    needs: release
-    if: needs.release.outputs.media_lambda != ''
+    needs: [build-media-lambda, release]
+    if: >-
+      !cancelled() && needs.release.result == 'success' &&
+      needs.release.outputs.media_lambda != ''
     runs-on: ubuntu-latest
     env:
       IMAGE: ${{ needs.release.outputs.media_lambda }}
