@@ -2,42 +2,65 @@ name: deploy-prod (parallel builds demo)
 
 # A dry run of the proposed deploy-prod layout:
 #   - every app builds in its own job, and all builds start together after preflight;
-#   - each deploy waits only for its own build;
+#   - Release waits for every build and passes only if none failed, so a release
+#     ships with all its images or not at all. It writes the release manifest:
+#     the one list of images the deploys use;
+#   - every deploy waits for Release;
 #   - the UI deploy also waits for the API deploy, so the UI never goes live
 #     ahead of the API it calls.
 # Nothing is built or deployed. Each step sleeps for the time the real step took
 # in the 2 Dec 2026 prod run, at 10 seconds per real minute (UI build 8.4 min -> 84 s).
+#
+# Failure controls shown here:
+#   - fail_ui_build fails the UI build on the first attempt only. Release and
+#     every deploy are skipped. "Re-run failed jobs" rebuilds only the UI, then
+#     Release and the deploys run.
+#   - fail_api_deploy fails the API deploy on the first attempt only. Use
+#     "Re-run failed jobs": the deploys re-run with the images already built,
+#     and no build job runs again.
+#   - version deploys images that already exist instead of building: the build
+#     jobs are skipped and every selected deploy uses that tag. Also how you roll
+#     back to an older release.
+#   - each Lambda deploy rolls itself back to its previous image if it fails.
 
 on:
   workflow_dispatch:
     inputs:
       api:
-        description: API, analytics and worker changed
+        description: API, analytics and worker
         type: boolean
         default: true
       ui:
-        description: UI changed
+        description: UI
         type: boolean
         default: true
       interviewer:
-        description: Interviewer changed
+        description: Interviewer
         type: boolean
         default: true
       lambdas:
-        description: Lambdas changed
+        description: Lambdas
         type: boolean
         default: true
       modal:
-        description: Modal apps changed
+        description: Modal apps
         type: boolean
         default: true
+      version:
+        description: Deploy this existing image tag instead of building (empty = build)
+        type: string
+        default: ""
       fail_ui_build:
-        description: Make the UI build fail, to see what still deploys
+        description: Make the UI build fail on the first attempt (then Re-run failed jobs)
+        type: boolean
+        default: false
+      fail_api_deploy:
+        description: Make the API deploy fail on the first attempt (then Re-run failed jobs)
         type: boolean
         default: false
   # Same switches from the API:
   #   gh api repos/OWNER/REPO/dispatches -f event_type=deploy \
-  #     -F 'client_payload[api]=true' -F 'client_payload[ui]=true'
+  #     -F 'client_payload[api]=true' -F 'client_payload[ui]=true' -f 'client_payload[version]='
   repository_dispatch:
     types: [deploy]
 
@@ -51,9 +74,12 @@ jobs:
       interviewer: ${{ steps.plan.outputs.interviewer }}
       lambdas: ${{ steps.plan.outputs.lambdas }}
       modal: ${{ steps.plan.outputs.modal }}
+      version: ${{ steps.plan.outputs.version }}
+      build: ${{ steps.plan.outputs.build }}
       fail_ui_build: ${{ steps.plan.outputs.fail_ui_build }}
+      fail_api_deploy: ${{ steps.plan.outputs.fail_api_deploy }}
     steps:
-      - name: Decide what to deploy (0.3 min in prod)
+      - name: Decide what to build and deploy (0.3 min in prod)
         id: plan
         env:
           EVENT: ${{ github.event_name }}
@@ -62,20 +88,26 @@ jobs:
         run: |
           # The Run workflow form, or client_payload for repository_dispatch.
           if [ "$EVENT" = workflow_dispatch ]; then SRC="$FORM"; else SRC="$PAYLOAD"; fi
-          for k in api ui interviewer lambdas modal fail_ui_build; do
+          for k in api ui interviewer lambdas modal fail_ui_build fail_api_deploy; do
             v=$(jq -r --arg k "$k" '.[$k] // false' <<<"$SRC")
             echo "$k=$v" >> "$GITHUB_OUTPUT"
             echo "$k: $v"
           done
+          VERSION=$(jq -r '.version // ""' <<<"$SRC")
+          if [ -n "$VERSION" ]; then BUILD=false; else BUILD=true; fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "version: ${VERSION:-<build new images>}"
           sleep 3
 
   # ---------------------------------------------------------------- builds
-  # All start together. Each pushes a versioned tag and hands it to its deploy.
+  # All start together, and only when no existing version was given. Each
+  # pushes a versioned tag and hands it to Release as a job output.
 
   build-api:
     name: Build API
     needs: preflight
-    if: needs.preflight.outputs.api == 'true'
+    if: needs.preflight.outputs.build == 'true' && needs.preflight.outputs.api == 'true'
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.build.outputs.image }}
@@ -89,7 +121,7 @@ jobs:
   build-ui:
     name: Build UI
     needs: preflight
-    if: needs.preflight.outputs.ui == 'true'
+    if: needs.preflight.outputs.build == 'true' && needs.preflight.outputs.ui == 'true'
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.build.outputs.image }}
@@ -100,8 +132,8 @@ jobs:
           FAIL: ${{ needs.preflight.outputs.fail_ui_build }}
         run: |
           sleep 40
-          if [ "$FAIL" = true ]; then
-            echo "::error::Simulated UI build failure"
+          if [ "$FAIL" = true ] && [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
+            echo "::error::Simulated UI build failure. Release and every deploy are skipped. Use Re-run failed jobs: only the UI is rebuilt."
             exit 1
           fi
           sleep 44
@@ -110,7 +142,7 @@ jobs:
   build-interviewer:
     name: Build interviewer
     needs: preflight
-    if: needs.preflight.outputs.interviewer == 'true'
+    if: needs.preflight.outputs.build == 'true' && needs.preflight.outputs.interviewer == 'true'
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.build.outputs.image }}
@@ -124,7 +156,7 @@ jobs:
   build-gen-lambda:
     name: Build gen Lambda
     needs: preflight
-    if: needs.preflight.outputs.lambdas == 'true'
+    if: needs.preflight.outputs.build == 'true' && needs.preflight.outputs.lambdas == 'true'
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.build.outputs.image }}
@@ -138,7 +170,7 @@ jobs:
   build-grading-lambda:
     name: Build grading Lambda
     needs: preflight
-    if: needs.preflight.outputs.lambdas == 'true'
+    if: needs.preflight.outputs.build == 'true' && needs.preflight.outputs.lambdas == 'true'
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.build.outputs.image }}
@@ -152,7 +184,7 @@ jobs:
   build-embedding-lambda:
     name: Build embedding Lambda
     needs: preflight
-    if: needs.preflight.outputs.lambdas == 'true'
+    if: needs.preflight.outputs.build == 'true' && needs.preflight.outputs.lambdas == 'true'
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.build.outputs.image }}
@@ -166,7 +198,7 @@ jobs:
   build-media-lambda:
     name: Build media Lambda
     needs: preflight
-    if: needs.preflight.outputs.lambdas == 'true'
+    if: needs.preflight.outputs.build == 'true' && needs.preflight.outputs.lambdas == 'true'
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.build.outputs.image }}
@@ -177,95 +209,185 @@ jobs:
           sleep 5
           echo "image=evolv-media-lambda-prod:demo-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
 
+  # --------------------------------------------------------------- release
+  # The gate between building and deploying. It waits for every build and runs
+  # only when none failed: one failed build stops the whole release, so no app
+  # ships without the others. A build skipped on purpose (app not selected, or
+  # an existing version given) doesn't block it. It writes the release
+  # manifest, one image per selected app, and every deploy reads its image
+  # from here.
+
+  release:
+    name: Release
+    needs:
+      - preflight
+      - build-api
+      - build-ui
+      - build-interviewer
+      - build-gen-lambda
+      - build-grading-lambda
+      - build-embedding-lambda
+      - build-media-lambda
+    if: >-
+      !cancelled() && !contains(needs.*.result, 'failure')
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.manifest.outputs.version }}
+      api: ${{ steps.manifest.outputs.api }}
+      ui: ${{ steps.manifest.outputs.ui }}
+      interviewer: ${{ steps.manifest.outputs.interviewer }}
+      gen_lambda: ${{ steps.manifest.outputs.gen_lambda }}
+      grading_lambda: ${{ steps.manifest.outputs.grading_lambda }}
+      embedding_lambda: ${{ steps.manifest.outputs.embedding_lambda }}
+      media_lambda: ${{ steps.manifest.outputs.media_lambda }}
+    steps:
+      - name: Write the release manifest
+        id: manifest
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          # The release version: the tag given to deploy, or this run's new tag.
+          VERSION=$(jq -r '.preflight.outputs.version' <<<"$NEEDS")
+          [ -n "$VERSION" ] || VERSION="demo-$GITHUB_RUN_NUMBER"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          printf '## Release %s\n\n| App | Image |\n|---|---|\n' "$VERSION" >> "$GITHUB_STEP_SUMMARY"
+          # Per app: manifest name, preflight switch, build job, image repo.
+          # The image is the one its build pushed, or the given version's tag.
+          while read -r name switch job repo; do
+            [ "$(jq -r --arg s "$switch" '.preflight.outputs[$s]' <<<"$NEEDS")" = true ] || continue
+            image=$(jq -r --arg j "$job" '.[$j].outputs.image // ""' <<<"$NEEDS")
+            [ -n "$image" ] || image="$repo:$VERSION"
+            echo "$name=$image" >> "$GITHUB_OUTPUT"
+            echo "| $name | \`$image\` |" >> "$GITHUB_STEP_SUMMARY"
+            echo "$name: $image"
+          done <<'EOF'
+          api              api          build-api              evolv-apiv2-prod
+          ui               ui           build-ui               evolv-uiv2-prod
+          interviewer      interviewer  build-interviewer      evolv-interviewer-prod
+          gen_lambda       lambdas      build-gen-lambda       evolv-gen-lambda-prod
+          grading_lambda   lambdas      build-grading-lambda   evolv-grading-lambda-prod
+          embedding_lambda lambdas      build-embedding-lambda evolv-embedding-lambda-prod
+          media_lambda     lambdas      build-media-lambda     evolv-media-lambda-prod
+          EOF
+
   # --------------------------------------------------------------- deploys
-  # Each waits only for its own build.
+  # Every deploy waits for Release and takes its image from the manifest. An
+  # app that isn't in the manifest (not selected) is skipped, and when Release
+  # doesn't run, nothing deploys.
 
   deploy-api:
     name: Deploy API
-    needs: build-api
+    needs: [preflight, release]
+    if: needs.release.outputs.api != ''
     runs-on: ubuntu-latest
     env:
-      IMAGE: ${{ needs.build-api.outputs.image }}
+      IMAGE: ${{ needs.release.outputs.api }}
+      FAIL: ${{ needs.preflight.outputs.fail_api_deploy }}
     steps:
       - name: Deploy analytics, rolling (3.6 min in prod)
-        run: echo "deploying $IMAGE" && sleep 36
+        run: echo "deploying $IMAGE" && sleep 10
       - name: Deploy API, rolling (3.0 min in prod)
-        run: echo "deploying $IMAGE" && sleep 30
+        run: |
+          echo "deploying $IMAGE (attempt $GITHUB_RUN_ATTEMPT)"
+          sleep 10
+          if [ "$FAIL" = true ] && [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
+            echo "::error::Simulated API deploy failure. In prod the ECS circuit breaker rolls the API back to its previous version. Use Re-run failed jobs: no image is rebuilt."
+            exit 1
+          fi
       - name: Deploy worker, rolling (2.9 min in prod)
-        run: echo "deploying $IMAGE" && sleep 29
+        run: echo "deploying $IMAGE" && sleep 10
 
   deploy-ui:
     name: Deploy UI
     # Also after the API, so the UI never goes live ahead of the API it calls.
-    # always(): a run without API changes skips deploy-api, which would
-    # otherwise skip this job too.
-    needs: [build-ui, deploy-api]
+    # A skipped API deploy (API not in this release) still lets it go; a failed
+    # one doesn't.
+    needs: [release, deploy-api]
     if: >-
-      always() && needs.build-ui.result == 'success' &&
-      needs.deploy-api.result != 'failure' && needs.deploy-api.result != 'cancelled'
+      !cancelled() && needs.release.result == 'success' &&
+      needs.release.outputs.ui != '' && needs.deploy-api.result != 'failure'
     runs-on: ubuntu-latest
     env:
-      IMAGE: ${{ needs.build-ui.outputs.image }}
+      IMAGE: ${{ needs.release.outputs.ui }}
     steps:
       - name: Deploy UI, rolling (4.8 min in prod)
-        run: echo "deploying $IMAGE" && sleep 48
+        run: echo "deploying $IMAGE" && sleep 10
       - name: Tag the image latest, now that it shipped
         run: echo "tagging $IMAGE as latest"
 
   deploy-interviewer:
     name: Deploy interviewer
-    needs: build-interviewer
+    needs: release
+    if: needs.release.outputs.interviewer != ''
     runs-on: ubuntu-latest
     env:
-      IMAGE: ${{ needs.build-interviewer.outputs.image }}
+      IMAGE: ${{ needs.release.outputs.interviewer }}
     steps:
       - name: Deploy interviewer, rolling (2.4 min in prod)
         run: echo "deploying $IMAGE" && sleep 24
 
   deploy-gen-lambda:
     name: Deploy gen Lambda
-    needs: build-gen-lambda
+    needs: release
+    if: needs.release.outputs.gen_lambda != ''
     runs-on: ubuntu-latest
     env:
-      IMAGE: ${{ needs.build-gen-lambda.outputs.image }}
+      IMAGE: ${{ needs.release.outputs.gen_lambda }}
     steps:
       - name: Update function code + smoke (0.4 min in prod)
         run: echo "deploying $IMAGE" && sleep 4
+      - name: Roll back to the previous image (only if this job failed)
+        if: failure()
+        run: echo "restoring the image recorded before the update"
 
   deploy-grading-lambda:
     name: Deploy grading Lambda
-    needs: build-grading-lambda
+    needs: release
+    if: needs.release.outputs.grading_lambda != ''
     runs-on: ubuntu-latest
     env:
-      IMAGE: ${{ needs.build-grading-lambda.outputs.image }}
+      IMAGE: ${{ needs.release.outputs.grading_lambda }}
     steps:
       - name: Update function code + smoke (0.5 min in prod)
         run: echo "deploying $IMAGE" && sleep 5
+      - name: Roll back to the previous image (only if this job failed)
+        if: failure()
+        run: echo "restoring the image recorded before the update"
 
   deploy-embedding-lambda:
     name: Deploy embedding Lambda
-    needs: build-embedding-lambda
+    needs: release
+    if: needs.release.outputs.embedding_lambda != ''
     runs-on: ubuntu-latest
     env:
-      IMAGE: ${{ needs.build-embedding-lambda.outputs.image }}
+      IMAGE: ${{ needs.release.outputs.embedding_lambda }}
     steps:
       - name: Update function code + smoke (0.7 min in prod)
         run: echo "deploying $IMAGE" && sleep 7
+      - name: Roll back to the previous image (only if this job failed)
+        if: failure()
+        run: echo "restoring the image recorded before the update"
 
   deploy-media-lambda:
     name: Deploy media Lambda
-    needs: build-media-lambda
+    needs: release
+    if: needs.release.outputs.media_lambda != ''
     runs-on: ubuntu-latest
     env:
-      IMAGE: ${{ needs.build-media-lambda.outputs.image }}
+      IMAGE: ${{ needs.release.outputs.media_lambda }}
     steps:
       - name: Update function code + smoke (0.3 min in prod)
         run: echo "deploying $IMAGE" && sleep 3
+      - name: Roll back to the previous image (only if this job failed)
+        if: failure()
+        run: echo "restoring the image recorded before the update"
 
   deploy-modal:
     name: Deploy Modal
-    # No build job: Modal builds its images itself during `modal deploy`.
-    needs: preflight
+    # No build job: Modal builds its images itself during `modal deploy`. It
+    # still waits for Release, so it doesn't ship when a failed build stopped
+    # the rest of the release.
+    needs: [preflight, release]
     if: needs.preflight.outputs.modal == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -276,6 +398,7 @@ jobs:
   notify-end:
     name: Notify end
     needs:
+      - release
       - deploy-api
       - deploy-ui
       - deploy-interviewer
@@ -290,5 +413,7 @@ jobs:
       - name: Post the result
         env:
           NEEDS: ${{ toJSON(needs) }}
+          VERSION: ${{ needs.release.outputs.version }}
         run: |
+          echo "release ${VERSION:-<not released>}, attempt $GITHUB_RUN_ATTEMPT"
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
