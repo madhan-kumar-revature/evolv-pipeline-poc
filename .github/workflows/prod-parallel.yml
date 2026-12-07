@@ -1,0 +1,294 @@
+name: deploy-prod (parallel builds demo)
+
+# A dry run of the proposed deploy-prod layout:
+#   - every app builds in its own job, and all builds start together after preflight;
+#   - each deploy waits only for its own build;
+#   - the UI deploy also waits for the API deploy, so the UI never goes live
+#     ahead of the API it calls.
+# Nothing is built or deployed. Each step sleeps for the time the real step took
+# in the 2 Dec 2026 prod run, at 10 seconds per real minute (UI build 8.4 min -> 84 s).
+
+on:
+  workflow_dispatch:
+    inputs:
+      api:
+        description: API, analytics and worker changed
+        type: boolean
+        default: true
+      ui:
+        description: UI changed
+        type: boolean
+        default: true
+      interviewer:
+        description: Interviewer changed
+        type: boolean
+        default: true
+      lambdas:
+        description: Lambdas changed
+        type: boolean
+        default: true
+      modal:
+        description: Modal apps changed
+        type: boolean
+        default: true
+      fail_ui_build:
+        description: Make the UI build fail, to see what still deploys
+        type: boolean
+        default: false
+  # Same switches from the API:
+  #   gh api repos/OWNER/REPO/dispatches -f event_type=deploy \
+  #     -F 'client_payload[api]=true' -F 'client_payload[ui]=true'
+  repository_dispatch:
+    types: [deploy]
+
+jobs:
+  preflight:
+    name: Preflight
+    runs-on: ubuntu-latest
+    outputs:
+      api: ${{ steps.plan.outputs.api }}
+      ui: ${{ steps.plan.outputs.ui }}
+      interviewer: ${{ steps.plan.outputs.interviewer }}
+      lambdas: ${{ steps.plan.outputs.lambdas }}
+      modal: ${{ steps.plan.outputs.modal }}
+      fail_ui_build: ${{ steps.plan.outputs.fail_ui_build }}
+    steps:
+      - name: Decide what to deploy (0.3 min in prod)
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          FORM: ${{ toJSON(inputs) }}
+          PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+        run: |
+          # The Run workflow form, or client_payload for repository_dispatch.
+          if [ "$EVENT" = workflow_dispatch ]; then SRC="$FORM"; else SRC="$PAYLOAD"; fi
+          for k in api ui interviewer lambdas modal fail_ui_build; do
+            v=$(jq -r --arg k "$k" '.[$k] // false' <<<"$SRC")
+            echo "$k=$v" >> "$GITHUB_OUTPUT"
+            echo "$k: $v"
+          done
+          sleep 3
+
+  # ---------------------------------------------------------------- builds
+  # All start together. Each pushes a versioned tag and hands it to its deploy.
+
+  build-api:
+    name: Build API
+    needs: preflight
+    if: needs.preflight.outputs.api == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    steps:
+      - name: Build & push API_v2 image (0.8 min in prod)
+        id: build
+        run: |
+          sleep 8
+          echo "image=evolv-apiv2-prod:demo-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+  build-ui:
+    name: Build UI
+    needs: preflight
+    if: needs.preflight.outputs.ui == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    steps:
+      - name: Build & push UI_v2 image, versioned tag only (8.4 min in prod)
+        id: build
+        env:
+          FAIL: ${{ needs.preflight.outputs.fail_ui_build }}
+        run: |
+          sleep 40
+          if [ "$FAIL" = true ]; then
+            echo "::error::Simulated UI build failure"
+            exit 1
+          fi
+          sleep 44
+          echo "image=evolv-uiv2-prod:demo-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+  build-interviewer:
+    name: Build interviewer
+    needs: preflight
+    if: needs.preflight.outputs.interviewer == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    steps:
+      - name: Build & push interviewer image (1.0 min in prod)
+        id: build
+        run: |
+          sleep 10
+          echo "image=evolv-interviewer-prod:demo-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+  build-gen-lambda:
+    name: Build gen Lambda
+    needs: preflight
+    if: needs.preflight.outputs.lambdas == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    steps:
+      - name: Build & push Gen Lambda image (0.9 min in prod)
+        id: build
+        run: |
+          sleep 9
+          echo "image=evolv-gen-lambda-prod:demo-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+  build-grading-lambda:
+    name: Build grading Lambda
+    needs: preflight
+    if: needs.preflight.outputs.lambdas == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    steps:
+      - name: Build & push Grading Lambda image (2.1 min in prod)
+        id: build
+        run: |
+          sleep 21
+          echo "image=evolv-grading-lambda-prod:demo-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+  build-embedding-lambda:
+    name: Build embedding Lambda
+    needs: preflight
+    if: needs.preflight.outputs.lambdas == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    steps:
+      - name: Build & push Embedding Lambda image (2.4 min in prod)
+        id: build
+        run: |
+          sleep 24
+          echo "image=evolv-embedding-lambda-prod:demo-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+  build-media-lambda:
+    name: Build media Lambda
+    needs: preflight
+    if: needs.preflight.outputs.lambdas == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    steps:
+      - name: Build & push Media Lambda image (0.5 min in prod)
+        id: build
+        run: |
+          sleep 5
+          echo "image=evolv-media-lambda-prod:demo-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+  # --------------------------------------------------------------- deploys
+  # Each waits only for its own build.
+
+  deploy-api:
+    name: Deploy API
+    needs: build-api
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.build-api.outputs.image }}
+    steps:
+      - name: Deploy analytics, rolling (3.6 min in prod)
+        run: echo "deploying $IMAGE" && sleep 36
+      - name: Deploy API, rolling (3.0 min in prod)
+        run: echo "deploying $IMAGE" && sleep 30
+      - name: Deploy worker, rolling (2.9 min in prod)
+        run: echo "deploying $IMAGE" && sleep 29
+
+  deploy-ui:
+    name: Deploy UI
+    # Also after the API, so the UI never goes live ahead of the API it calls.
+    # always(): a run without API changes skips deploy-api, which would
+    # otherwise skip this job too.
+    needs: [build-ui, deploy-api]
+    if: >-
+      always() && needs.build-ui.result == 'success' &&
+      needs.deploy-api.result != 'failure' && needs.deploy-api.result != 'cancelled'
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.build-ui.outputs.image }}
+    steps:
+      - name: Deploy UI, rolling (4.8 min in prod)
+        run: echo "deploying $IMAGE" && sleep 48
+      - name: Tag the image latest, now that it shipped
+        run: echo "tagging $IMAGE as latest"
+
+  deploy-interviewer:
+    name: Deploy interviewer
+    needs: build-interviewer
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.build-interviewer.outputs.image }}
+    steps:
+      - name: Deploy interviewer, rolling (2.4 min in prod)
+        run: echo "deploying $IMAGE" && sleep 24
+
+  deploy-gen-lambda:
+    name: Deploy gen Lambda
+    needs: build-gen-lambda
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.build-gen-lambda.outputs.image }}
+    steps:
+      - name: Update function code + smoke (0.4 min in prod)
+        run: echo "deploying $IMAGE" && sleep 4
+
+  deploy-grading-lambda:
+    name: Deploy grading Lambda
+    needs: build-grading-lambda
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.build-grading-lambda.outputs.image }}
+    steps:
+      - name: Update function code + smoke (0.5 min in prod)
+        run: echo "deploying $IMAGE" && sleep 5
+
+  deploy-embedding-lambda:
+    name: Deploy embedding Lambda
+    needs: build-embedding-lambda
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.build-embedding-lambda.outputs.image }}
+    steps:
+      - name: Update function code + smoke (0.7 min in prod)
+        run: echo "deploying $IMAGE" && sleep 7
+
+  deploy-media-lambda:
+    name: Deploy media Lambda
+    needs: build-media-lambda
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.build-media-lambda.outputs.image }}
+    steps:
+      - name: Update function code + smoke (0.3 min in prod)
+        run: echo "deploying $IMAGE" && sleep 3
+
+  deploy-modal:
+    name: Deploy Modal
+    # No build job: Modal builds its images itself during `modal deploy`.
+    needs: preflight
+    if: needs.preflight.outputs.modal == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy the Modal apps (4.2 min in prod)
+        run: sleep 42
+
+  # ---------------------------------------------------------------- report
+  notify-end:
+    name: Notify end
+    needs:
+      - deploy-api
+      - deploy-ui
+      - deploy-interviewer
+      - deploy-gen-lambda
+      - deploy-grading-lambda
+      - deploy-embedding-lambda
+      - deploy-media-lambda
+      - deploy-modal
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post the result
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
