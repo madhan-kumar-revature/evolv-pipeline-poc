@@ -4,11 +4,14 @@ name: deploy-prod (parallel builds demo)
 #   - every app builds in its own job, and all builds start together after preflight;
 #   - each deploy waits only for its own build, so one app's failed build stops
 #     only that app;
-#   - the UI deploy also waits for the API deploy, so the UI never goes live
-#     ahead of the API it calls.
+#   - analytics, the API and the worker share the API image but deploy in their
+#     own jobs: analytics first (it reads the events the API sends), then the
+#     API, then the worker and the UI at the same time. The UI waits for the
+#     API, so it never goes live ahead of the API it calls, but not for the
+#     worker.
 # Nothing is built or deployed. Each step sleeps for the time the real step took
-# in the 2 Dec 2026 prod run, at 10 seconds per real minute (UI build 8.4 min -> 84 s),
-# except the API and UI deploy steps, shortened to 10 s each.
+# in prod run 48072701635 (8 Dec 2026), at 10 seconds per real minute
+# (UI build 6.2 min -> 62 s).
 #
 # Failure controls shown here:
 #   - fail_ui_build fails the UI build on the first attempt only. Only the UI
@@ -105,16 +108,17 @@ jobs:
 
   build-api:
     name: Build API
+    # One image for analytics, the API and the worker.
     needs: preflight
     if: needs.preflight.outputs.build == 'true' && needs.preflight.outputs.api == 'true'
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.build.outputs.image }}
     steps:
-      - name: Build & push API_v2 image (0.8 min in prod)
+      - name: Build & push API_v2 image (0.7 min in prod)
         id: build
         run: |
-          sleep 8
+          sleep 7
           echo "image=evolv-apiv2-prod:demo-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
 
   build-ui:
@@ -125,17 +129,17 @@ jobs:
     outputs:
       image: ${{ steps.build.outputs.image }}
     steps:
-      - name: Build & push UI_v2 image, versioned tag only (8.4 min in prod)
+      - name: Build & push UI_v2 image, versioned tag only (6.2 min in prod)
         id: build
         env:
           FAIL: ${{ needs.preflight.outputs.fail_ui_build }}
         run: |
-          sleep 40
+          sleep 30
           if [ "$FAIL" = true ] && [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
             echo "::error::Simulated UI build failure. Only the UI deploy is skipped. Use Re-run failed jobs: only the UI is rebuilt, then deployed."
             exit 1
           fi
-          sleep 44
+          sleep 32
           echo "image=evolv-uiv2-prod:demo-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
 
   build-interviewer:
@@ -160,10 +164,10 @@ jobs:
     outputs:
       image: ${{ steps.build.outputs.image }}
     steps:
-      - name: Build & push Gen Lambda image (0.9 min in prod)
+      - name: Build & push Gen Lambda image, arm64 (1.1 min in prod)
         id: build
         run: |
-          sleep 9
+          sleep 10
           echo "image=evolv-gen-lambda-prod:demo-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
 
   build-grading-lambda:
@@ -174,10 +178,10 @@ jobs:
     outputs:
       image: ${{ steps.build.outputs.image }}
     steps:
-      - name: Build & push Grading Lambda image (2.1 min in prod)
+      - name: Build & push Grading Lambda image (3.5 min in prod)
         id: build
         run: |
-          sleep 21
+          sleep 35
           echo "image=evolv-grading-lambda-prod:demo-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
 
   build-embedding-lambda:
@@ -188,10 +192,10 @@ jobs:
     outputs:
       image: ${{ steps.build.outputs.image }}
     steps:
-      - name: Build & push Embedding Lambda image (2.4 min in prod)
+      - name: Build & push Embedding Lambda image (2.6 min in prod)
         id: build
         run: |
-          sleep 24
+          sleep 26
           echo "image=evolv-embedding-lambda-prod:demo-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
 
   build-media-lambda:
@@ -202,20 +206,24 @@ jobs:
     outputs:
       image: ${{ steps.build.outputs.image }}
     steps:
-      - name: Build & push Media Lambda image (0.5 min in prod)
+      - name: Build & push Media Lambda image (0.7 min in prod)
         id: build
         run: |
-          sleep 5
+          sleep 7
           echo "image=evolv-media-lambda-prod:demo-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
 
   # --------------------------------------------------------------- deploys
-  # Each waits only for its own build. It runs when its build succeeded, or
-  # when the build was skipped because an existing version was given; it then
-  # uses that version's tag. !cancelled() keeps a skipped build from skipping
-  # the deploy, but still stops it when someone cancels the run.
+  # Each runs when its build succeeded, or when the build was skipped because
+  # an existing version was given; it then uses that version's tag.
+  # !cancelled() keeps a skipped build from skipping the deploy, but still
+  # stops it when someone cancels the run. Every deploy first records the
+  # version live now (for a rollback). Every ECS deploy then fails unless the
+  # new version is running, which includes ECS having rolled it back itself.
 
-  deploy-api:
-    name: Deploy API
+  deploy-analytics:
+    name: Deploy analytics
+    # First of the three that share the API image: analytics reads the events
+    # the API sends, so it must run the new version before the API changes.
     needs: [preflight, build-api]
     if: >-
       !cancelled() && needs.preflight.outputs.api == 'true' &&
@@ -223,38 +231,81 @@ jobs:
     runs-on: ubuntu-latest
     env:
       IMAGE: ${{ needs.build-api.outputs.image || format('evolv-apiv2-prod:{0}', needs.preflight.outputs.version) }}
+    steps:
+      - name: Record the version live now
+        run: echo "rollback analytics task-def <current>"
+      - name: Deploy analytics, rolling (2.8 min in prod)
+        run: echo "deploying $IMAGE" && sleep 28
+      - name: Verify analytics runs the new version (0.6 min in prod)
+        run: echo "analytics runs $IMAGE" && sleep 6
+
+  deploy-api:
+    name: Deploy API
+    # Only once analytics runs the new version.
+    needs: [preflight, build-api, deploy-analytics]
+    if: >-
+      !cancelled() && needs.preflight.outputs.api == 'true' &&
+      needs.deploy-analytics.result == 'success'
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.build-api.outputs.image || format('evolv-apiv2-prod:{0}', needs.preflight.outputs.version) }}
       FAIL: ${{ needs.preflight.outputs.fail_api_deploy }}
     steps:
-      - name: Deploy analytics, rolling (3.6 min in prod)
-        run: echo "deploying $IMAGE" && sleep 10
-      - name: Deploy API, rolling (3.0 min in prod)
+      - name: Record the version live now
+        run: echo "rollback API task-def <current>"
+      - name: Deploy API, rolling (6.0 min in prod)
         run: |
           echo "deploying $IMAGE (attempt $GITHUB_RUN_ATTEMPT)"
-          sleep 10
+          sleep 60
           if [ "$FAIL" = true ] && [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
-            echo "::error::Simulated API deploy failure. In prod the ECS circuit breaker rolls the API back to its previous version. Use Re-run failed jobs: no image is rebuilt."
+            echo "::error::Simulated API deploy failure. In prod the ECS circuit breaker rolls the API back to its previous version. The worker and UI deploys are skipped. Use Re-run failed jobs: no image is rebuilt."
             exit 1
           fi
-      - name: Deploy worker, rolling (2.9 min in prod)
-        run: echo "deploying $IMAGE" && sleep 10
+      - name: Verify API runs the new version
+        run: echo "API runs $IMAGE"
+      - name: Tag the image latest, now that it shipped
+        run: echo "tagging $IMAGE as latest"
+
+  deploy-worker:
+    name: Deploy worker
+    # After the API, as before, but in its own job so the UI doesn't wait for it.
+    needs: [preflight, build-api, deploy-api]
+    if: >-
+      !cancelled() && needs.deploy-api.result == 'success'
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.build-api.outputs.image || format('evolv-apiv2-prod:{0}', needs.preflight.outputs.version) }}
+    steps:
+      - name: Record the version live now
+        run: echo "rollback worker task-def <current>"
+      - name: Deploy worker, rolling (3.1 min in prod)
+        run: echo "deploying $IMAGE" && sleep 31
+      - name: Verify worker runs the new version
+        run: echo "worker runs $IMAGE"
 
   deploy-ui:
     name: Deploy UI
-    # Also after the API, so the UI never goes live ahead of the API it calls.
-    # A skipped API deploy (no API changes) still lets it go; a failed one doesn't.
-    # Neither does a failed API build: it skips the API deploy, and that skip
-    # alone would let a new UI go live against the old API.
-    needs: [preflight, build-api, build-ui, deploy-api]
+    # After the API, so the UI never goes live ahead of the API it calls; not
+    # after the worker. A skipped API deploy (API not selected) still lets it
+    # go. A failed API build, analytics deploy or API deploy doesn't: each of
+    # those skips the API deploy, and that skip alone would let a new UI go
+    # live against the old API.
+    needs: [preflight, build-api, build-ui, deploy-analytics, deploy-api]
     if: >-
       !cancelled() && needs.preflight.outputs.ui == 'true' &&
       (needs.build-ui.result == 'success' || needs.preflight.outputs.build == 'false') &&
-      needs.build-api.result != 'failure' && needs.deploy-api.result != 'failure'
+      needs.build-api.result != 'failure' && needs.deploy-analytics.result != 'failure' &&
+      needs.deploy-api.result != 'failure'
     runs-on: ubuntu-latest
     env:
       IMAGE: ${{ needs.build-ui.outputs.image || format('evolv-uiv2-prod:{0}', needs.preflight.outputs.version) }}
     steps:
-      - name: Deploy UI, rolling (4.8 min in prod)
-        run: echo "deploying $IMAGE" && sleep 10
+      - name: Record the version live now
+        run: echo "rollback UI task-def <current>"
+      - name: Deploy UI, rolling (3.0 min in prod)
+        run: echo "deploying $IMAGE" && sleep 30
+      - name: Verify UI runs the new version
+        run: echo "UI runs $IMAGE"
       - name: Tag the image latest, now that it shipped
         run: echo "tagging $IMAGE as latest"
 
@@ -268,8 +319,12 @@ jobs:
     env:
       IMAGE: ${{ needs.build-interviewer.outputs.image || format('evolv-interviewer-prod:{0}', needs.preflight.outputs.version) }}
     steps:
-      - name: Deploy interviewer, rolling (2.4 min in prod)
-        run: echo "deploying $IMAGE" && sleep 24
+      - name: Record the version live now
+        run: echo "rollback interviewer task-def <current>"
+      - name: Deploy interviewer, rolling (2.2 min in prod)
+        run: echo "deploying $IMAGE" && sleep 22
+      - name: Verify interviewer runs the new version
+        run: echo "interviewer runs $IMAGE"
 
   deploy-gen-lambda:
     name: Deploy gen Lambda
@@ -281,6 +336,8 @@ jobs:
     env:
       IMAGE: ${{ needs.build-gen-lambda.outputs.image || format('evolv-gen-lambda-prod:{0}', needs.preflight.outputs.version) }}
     steps:
+      - name: Record the image live now
+        run: echo "previous gen Lambda image <current>"
       - name: Update function code + smoke (0.4 min in prod)
         run: echo "deploying $IMAGE" && sleep 4
       - name: Roll back to the previous image (only if this job failed)
@@ -297,6 +354,8 @@ jobs:
     env:
       IMAGE: ${{ needs.build-grading-lambda.outputs.image || format('evolv-grading-lambda-prod:{0}', needs.preflight.outputs.version) }}
     steps:
+      - name: Record the image live now
+        run: echo "previous grading Lambda image <current>"
       - name: Update function code + smoke (0.5 min in prod)
         run: echo "deploying $IMAGE" && sleep 5
       - name: Roll back to the previous image (only if this job failed)
@@ -313,6 +372,8 @@ jobs:
     env:
       IMAGE: ${{ needs.build-embedding-lambda.outputs.image || format('evolv-embedding-lambda-prod:{0}', needs.preflight.outputs.version) }}
     steps:
+      - name: Record the image live now
+        run: echo "previous embedding Lambda image <current>"
       - name: Update function code + smoke (0.7 min in prod)
         run: echo "deploying $IMAGE" && sleep 7
       - name: Roll back to the previous image (only if this job failed)
@@ -329,6 +390,8 @@ jobs:
     env:
       IMAGE: ${{ needs.build-media-lambda.outputs.image || format('evolv-media-lambda-prod:{0}', needs.preflight.outputs.version) }}
     steps:
+      - name: Record the image live now
+        run: echo "previous media Lambda image <current>"
       - name: Update function code + smoke (0.3 min in prod)
         run: echo "deploying $IMAGE" && sleep 3
       - name: Roll back to the previous image (only if this job failed)
@@ -342,14 +405,16 @@ jobs:
     if: needs.preflight.outputs.modal == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Deploy the Modal apps (4.2 min in prod)
-        run: sleep 42
+      - name: Deploy the Modal apps (0.6 min in prod)
+        run: sleep 6
 
   # ---------------------------------------------------------------- report
   notify-end:
     name: Notify end
     needs:
+      - deploy-analytics
       - deploy-api
+      - deploy-worker
       - deploy-ui
       - deploy-interviewer
       - deploy-gen-lambda
